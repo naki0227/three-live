@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Moving nested nodes (iOS, visionOS):** a node placed exactly at its parent's origin now moves in the right direction when the parent is rotated, and no longer moves twice when the parent moves.
 - **Android libraries on JitPack:** `com.github.google.three-live:*:v2.2.1` was built without its native code and doesn't work. Use `v2.2.2`. JitPack builds now fail when the native code is missing.
 - **Shadows under eaves and overhangs (Web):** low sun no longer leaks light under them.
 
