@@ -370,13 +370,14 @@
     }
 
     private var nodeByEntity: [ObjectIdentifier: Int] = [:]
-    private var inverseBakedSceneByNode: [Int: simd_float4x4] = [:]
+    var inverseBakedSceneByNode: [Int: simd_float4x4] = [:]
     /// Nodes whose entities a system gesture is moving; the session must not write to them.
     private var systemHeldNodes = Set<Int>()
     /// Bound nodes whose RealityKit parent differs from their expected glTF parent entity
     /// (e.g. an empty `robotics.link` Xform was stripped during USDZ export), so their transform
     /// is computed relative to `entity.parent` from `session.sceneMatrix`.
     private var sceneSpaceNodes: Set<Int> = []
+    var managedSpatialPanels: [ObjectIdentifier: ManagedSpatialPanelState] = [:]
     private var referenceEntity: Entity?
 
     /// The entity whose space is the session's scene space (the parent of the glTF scene roots):
