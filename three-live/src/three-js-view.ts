@@ -267,11 +267,7 @@ import {
 } from './plugin';
 import {CompressionLoaderManager} from './compression-loaders';
 import {StudioContactShadow} from './contact-shadow';
-import {
-  entryMeshes,
-  type RendererBounds,
-  type WebSceneRenderer,
-} from './renderer-adapter';
+import type {RendererBounds, WebSceneRenderer} from './renderer-adapter';
 import type {BoundedLruCache} from './resource-lru-cache';
 import {
   srgbImageToLinearHalfTexture,
@@ -2482,13 +2478,10 @@ export class ThreeJsView implements WebSceneRenderer {
           this.modelRoot.matrix.identity();
           this.modelRoot.updateMatrixWorld(true);
           if (this.turntableRotation !== 0) this.lastAppliedTurntable = Number.NaN;
-          const invRoot = this.tmpMat4.copy(this.modelRoot.matrixWorld).invert();
 
           // Collect meshes & bounds
           this.meshObjects = [];
           this.meshes = [];
-          // tslint:disable-next-line:no-any
-          const entryByGroup = new Map<THREE.Object3D, any>();
 
           root.traverse((obj) => {
             if ((obj as THREE.Mesh).isMesh) {
@@ -2528,74 +2521,54 @@ export class ThreeJsView implements WebSceneRenderer {
 
               this.meshObjects.push(m);
               this.trackTransmissive(m);
-              const primitive = {
+
+              // GLTFLoader splits a mesh with several primitives into one
+              // THREE.Mesh each, next to each other under a group for the node.
+              // They are one object.
+              const group =
+                m.parent === this.nodeObjects[gltfNodeIndex] ? m.parent : null;
+              const obj3d = group ?? m;
+              let entry = this.meshes[this.meshes.length - 1];
+              if (entry?.object3d !== obj3d) {
+                entry = {
+                  name: obj3d.name || gltfNode?.name || `mesh_${this.meshes.length}`,
+                  nodeIndex: gltfNodeIndex,
+                  visible: obj3d.visible,
+                  object3d: obj3d,
+                  meshParts: group && [],
+                  // `syncWorldMatrices()` below fills in the matrices.
+                  normalMatrix: new Float32Array(9),
+                  extras,
+                  userData: group ? {...m.userData, ...group.userData} : m.userData,
+                  primitives: [],
+                };
+                this.meshes.push(entry);
+              }
+              m.userData.__tlMeshIndex = this.meshes.length - 1;
+              entry.meshParts?.push(m);
+              entry.primitives.push({
                 materialIndex: gltfMatIndex,
                 positions: decodeBufferAttributeToFloat32(posAttr),
                 normals: decodeBufferAttributeToFloat32(normAttr),
                 uvs: decodeBufferAttributeToFloat32(uvAttr),
                 indices: decodeIndexAttribute(indexAttr),
-              };
-
-              // GLTFLoader splits a mesh with several primitives into one
-              // THREE.Mesh each, under a group for the node. They are one object.
-              const nodeObj = this.nodeObjects[gltfNodeIndex];
-              const group =
-                nodeObj && nodeObj !== m && m.parent === nodeObj ? nodeObj : null;
-              const owner = group ? entryByGroup.get(group) : undefined;
-              if (owner) {
-                m.userData.__tlMeshIndex = this.meshes.indexOf(owner);
-                owner.meshParts.push(m);
-                owner.primitives.push(primitive);
-                return;
-              }
-
-              const obj3d = group ?? m;
-              const transform = new Float32Array(
-                this.tmpMat4B.copy(invRoot).multiply(obj3d.matrixWorld).elements,
-              );
-              const normalMatrix = new Float32Array(9);
-              mat3NormalFromMat4(normalMatrix, transform);
-              const entry = {
-                name: obj3d.name || gltfNode?.name || `mesh_${this.meshes.length}`,
-                nodeIndex: gltfNodeIndex,
-                visible: obj3d.visible,
-                object3d: obj3d,
-                ...(group ? {meshParts: [m]} : {}),
-                transform,
-                normalMatrix,
-                extras,
-                userData: group ? {...m.userData, ...group.userData} : m.userData,
-                primitives: [primitive],
-                _lastTransform: new Float32Array(transform),
-              };
-              if (group) entryByGroup.set(group, entry);
-              this.meshes.push(entry);
+              });
             }
           });
           vPr5(this).pm = [...this.meshObjects];
-          const meshIdxByObj = new Map<THREE.Object3D, number>();
-          for (let mi = 0; mi < this.meshes.length; mi++) {
-            const mo = this.meshes[mi]?.object3d as THREE.Object3D | undefined;
-            if (mo) meshIdxByObj.set(mo, mi);
-          }
+          const meshIdxByObj = new Map<THREE.Object3D, number>(
+            this.meshes.map((entry, mi) => [entry.object3d, mi]),
+          );
           const order: Array<
             {kind: 'nonMesh'; nodeIdx: number} | {kind: 'mesh'; meshIdx: number}
           > = [];
           root.traverse((obj) => {
             const mi = meshIdxByObj.get(obj);
+            const nodeIdx = associations?.get(obj)?.nodes;
             if (mi !== undefined) {
               order.push({kind: 'mesh', meshIdx: mi});
-              return;
-            }
-            const assoc = associations?.get(obj);
-            if (
-              assoc &&
-              typeof assoc.nodes === 'number' &&
-              assoc.nodes >= 0 &&
-              assoc.nodes < nodeCount &&
-              this.nodeObjects[assoc.nodes] === obj
-            ) {
-              order.push({kind: 'nonMesh', nodeIdx: assoc.nodes});
+            } else if (typeof nodeIdx === 'number' && this.nodeObjects[nodeIdx] === obj) {
+              order.push({kind: 'nonMesh', nodeIdx});
             }
           });
           this.syncOrder = order;
@@ -3858,6 +3831,16 @@ export class ThreeJsView implements WebSceneRenderer {
     let anyTransformChanged = false;
     let anyVisibilityChanged = false;
 
+    // `world` relative to the parent of `obj`, or null when the parent is degenerate.
+    const toLocal = (obj: THREE.Object3D, world: THREE.Matrix4): THREE.Matrix4 | null => {
+      const parent = obj.parent;
+      if (!parent) return world;
+      parent.updateMatrixWorld(false);
+      return Math.abs(parent.matrixWorld.determinant()) > 1e-12
+        ? this.tmpMat4B.copy(parent.matrixWorld).invert().multiply(world)
+        : null;
+    };
+
     const syncMeshTransform = (
       // tslint:disable-next-line:no-any
       entry: any,
@@ -3872,23 +3855,11 @@ export class ThreeJsView implements WebSceneRenderer {
           : this.tmpMat4
               .copy(this.modelRoot.matrixWorld)
               .multiply(this.tmpMat4B.fromArray(tr));
-        if (obj.parent) {
-          obj.parent.updateMatrixWorld(false);
-          const det = obj.parent.matrixWorld.determinant();
-          obj.matrixAutoUpdate = false;
-          if (Math.abs(det) > 1e-12) {
-            const invParent = this.tmpMat4B.copy(obj.parent.matrixWorld).invert();
-            obj.matrix.copy(invParent).multiply(desiredWorld);
-          }
-          obj.matrixWorld.copy(desiredWorld);
-        } else {
-          obj.matrixAutoUpdate = false;
-          obj.matrix.copy(desiredWorld);
-          obj.matrixWorld.copy(desiredWorld);
-        }
-        if (entry.meshParts) {
-          for (const part of entry.meshParts) part.updateMatrixWorld(true);
-        }
+        const local = toLocal(obj, desiredWorld);
+        obj.matrixAutoUpdate = false;
+        if (local) obj.matrix.copy(local);
+        obj.matrixWorld.copy(desiredWorld);
+        for (const part of entry.meshParts ?? []) part.updateMatrixWorld(true);
         if (lastTr) {
           lastTr.set(tr);
         } else {
@@ -3906,7 +3877,6 @@ export class ThreeJsView implements WebSceneRenderer {
     // Guarantees every ancestor's matrixWorld is current before any descendant computes
     // `inv(parent.matrixWorld) * desiredWorld`, eliminating double-transforms on mixed
     // mesh <-> non-mesh hierarchies.
-    const syncedMeshIndices = new Set<number>();
     const order = this.syncOrder || [];
     for (let k = 0; k < order.length; k++) {
       const step = order[k];
@@ -3915,7 +3885,6 @@ export class ThreeJsView implements WebSceneRenderer {
         const obj = entry?.object3d as THREE.Object3D | undefined;
         if (entry && obj) {
           syncMeshTransform(entry, obj);
-          syncedMeshIndices.add(step.meshIdx);
         }
         continue;
       }
@@ -3928,20 +3897,12 @@ export class ThreeJsView implements WebSceneRenderer {
         const desiredWorld = this.tmpMat4
           .copy(this.modelRoot.matrixWorld)
           .multiply(this.tmpMat4B.fromArray(wm));
-        if (obj.parent) {
-          obj.parent.updateMatrixWorld(false);
-          const det = obj.parent.matrixWorld.determinant();
-          if (Math.abs(det) > 1e-12) {
-            const invParent = this.tmpMat4B.copy(obj.parent.matrixWorld).invert();
-            const localMat = this.tmpMat4B.copy(invParent).multiply(desiredWorld);
-            localMat.decompose(obj.position, obj.quaternion, obj.scale);
-            obj.updateMatrixWorld(true);
-          } else {
-            obj.matrixWorld.copy(desiredWorld);
-          }
-        } else {
-          desiredWorld.decompose(obj.position, obj.quaternion, obj.scale);
+        const local = toLocal(obj, desiredWorld);
+        if (local) {
+          local.decompose(obj.position, obj.quaternion, obj.scale);
           obj.updateMatrixWorld(true);
+        } else {
+          obj.matrixWorld.copy(desiredWorld);
         }
         if (lastWm) {
           lastWm.set(wm);
@@ -3965,10 +3926,8 @@ export class ThreeJsView implements WebSceneRenderer {
         continue;
       }
 
-      // Sync any mesh entry not already processed in `this.syncOrder`.
-      if (!syncedMeshIndices.has(i)) {
-        syncMeshTransform(entry, obj);
-      }
+      // Sync any mesh entry not in `this.syncOrder` (a no-op for the others).
+      syncMeshTransform(entry, obj);
 
       const prevVis = obj.visible;
       let vis = entry.visible !== false;
@@ -3983,12 +3942,12 @@ export class ThreeJsView implements WebSceneRenderer {
       obj.visible = vis;
       if (vis !== prevVis) anyVisibilityChanged = true;
 
-      const parts: THREE.Mesh[] = entryMeshes(entry);
+      const parts: THREE.Mesh[] = entry.meshParts ?? [obj];
       for (let p = 0; p < parts.length; p++) {
         const part = parts[p];
-        const sf = meshShd.get(part);
-        if (sup || (sf && sf & 4)) {
-          const flags = sup ? getMeshShd(part, entry.extras) | 4 : sf! & ~4;
+        const sf = getMeshShd(part, entry.extras);
+        if (sup || sf & 4) {
+          const flags = sup ? sf | 4 : sf & ~4;
           if (applyMeshCast(part, this.renderer.shadowMap.enabled, flags)) {
             anyVisibilityChanged = true;
           }
@@ -6637,6 +6596,7 @@ export class ThreeJsView implements WebSceneRenderer {
     const raw = this.raycastRaw(clientX, clientY);
     if (!raw) return null;
     const {hit, mesh: m, meshIndex, rect} = raw;
+    const entry = this.meshes?.[meshIndex];
     const normal = hit.face
       ? applyNorm(hit.face.normal.clone(), m.matrixWorld)
       : new THREE_RT.Vector3(0, 1, 0);
@@ -6672,16 +6632,10 @@ export class ThreeJsView implements WebSceneRenderer {
         : undefined;
     return {
       meshIndex,
-      meshName:
-        (this.meshes?.[meshIndex]?.meshParts && this.meshes[meshIndex].name) ||
-        m.name ||
-        `mesh_${meshIndex}`,
+      meshName: (entry?.meshParts && entry.name) || m.name || `mesh_${meshIndex}`,
       // The real glTF node (from GLTFLoader associations) so KHR_interactivity
       // `pointer/onSelect` on parent pivot nodes resolves; mesh order != node order.
-      nodeIndex:
-        typeof this.meshes?.[meshIndex]?.nodeIndex === 'number'
-          ? this.meshes[meshIndex].nodeIndex
-          : meshIndex,
+      nodeIndex: entry?.nodeIndex ?? meshIndex,
       distance: hit.distance,
       hitPoint: [hit.point.x, hit.point.y, hit.point.z],
       normal: [normal.x, normal.y, normal.z],
@@ -6831,7 +6785,7 @@ export class ThreeJsView implements WebSceneRenderer {
     if (typeof target === 'number') {
       return (
         this.meshes[target]?.object3d ??
-        this.meshObjects.find((m) => m.userData?.__tlMeshIndex === target) ??
+        this.meshObjects[target] ??
         null
       );
     }
@@ -6899,10 +6853,9 @@ export class ThreeJsView implements WebSceneRenderer {
     this.clearSelectionHighlights();
     const sel = (this.selectedMeshNames = new Set(names.filter(Boolean)));
     if (sel.size) {
-      const selected = (m: THREE.Mesh): boolean => {
-        if (sel.has(m.name)) return true;
-        const entry = this.meshes?.[m.userData?.__tlMeshIndex];
-        return Boolean(entry?.meshParts?.includes(m) && sel.has(entry.name));
+      const selected = (m: THREE.Mesh) => {
+        const entry = this.meshes[m.userData.__tlMeshIndex];
+        return sel.has(m.name) || (entry?.meshParts && sel.has(entry.name));
       };
       const shared = new Set<THREE.Material>();
       for (const m of this.meshObjects) {
