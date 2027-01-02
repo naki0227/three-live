@@ -1053,8 +1053,8 @@ test('Phase C lens shift, cutaway, hiddenMeshes & bookmark fovDeg/lensShift pari
   assert.ok(webView.includes('setCameraLensShift'));
   assert.ok(webView.includes('setViewOffset'));
   const webWalk = fs.readFileSync(path.join(repoRoot, 'three-live/src/plugins/walkthrough.ts'), 'utf8');
-  assert.ok(webWalk.includes('this.walkFov = Math.max(12, Math.min(110, bm.fovDeg))'));
-  assert.ok(webWalk.includes('setCameraLensShift?.(bm.lensShift ?? 0)'));
+  assert.ok(webWalk.includes('this.walkFov = Math.max(12, Math.min(110, pose.fovDeg))'));
+  assert.ok(webWalk.includes('setCameraLensShift?.(pose.lensShift ?? 0)'));
   const ktWalk = fs.readFileSync(
     path.join(repoRoot, 'mobile/android-runtime/src/main/java/com/google/threelive/WalkthroughController.kt'),
     'utf8',
@@ -1066,7 +1066,10 @@ test('Phase C lens shift, cutaway, hiddenMeshes & bookmark fovDeg/lensShift pari
     'utf8',
   );
   assert.ok(swiftWalk.includes('onLensShiftChanged'));
-  assert.ok(swiftWalk.includes('let clamped = max(12.0, min(110.0, fov))'));
+  assert.ok(
+    swiftWalk.includes('let clamped = max(12.0, min(110.0, fov))') ||
+      swiftWalk.includes('let clamped = max(CameraBookmark.minFovDeg, min(CameraBookmark.maxFovDeg, fov))'),
+  );
 
   // Shared selectBookmark resets cameraLensShift to 0 when a bookmark omits lensShift,
   // and levelCamera clears viewerBookmarkName and computes auto tilt-to-shift across all 3 platforms.
@@ -1112,13 +1115,17 @@ test('URL deep-link parsing (?demo=, ?model=, ?bridge=, #p=, #s=) and security v
     model: '',
     config: '',
     recording: '',
+    animation: '',
+    variant: '',
     sceneCode: '',
     hasScene: true,
   });
 
-  // Optional ?recording= param.
-  setLoc('https://example.github.io/three-live/studio/?model=./so101.glb&recording=./pick.tlrec');
+  // Optional ?recording=, ?animation=, ?variant= params.
+  setLoc('https://example.github.io/three-live/studio/?model=./so101.glb&recording=./pick.tlrec&animation=Slow%20Inspect&variant=Copper');
   assert.equal(parseStudioUrl(curEnv).recording, './pick.tlrec');
+  assert.equal(parseStudioUrl(curEnv).animation, 'Slow Inspect');
+  assert.equal(parseStudioUrl(curEnv).variant, 'Copper');
 
   // Optional ?config= param and validation.
   setLoc('https://example.github.io/three-live/studio/?model=./house.glb&config=./studio.json');
